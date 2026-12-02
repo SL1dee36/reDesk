@@ -23,6 +23,16 @@ WEB_DIR = Path(__file__).parent / "web"
 
 
 @dataclass
+class _ClientState:
+    label: str
+    ack: asyncio.Event
+    task: asyncio.Task | None = None
+    last_seq: int = 0
+    sent_frames: int = 0
+    sent_bytes: int = 0
+
+
+@dataclass
 class HostConfig:
     port: int = 8765
     key: str = ""
@@ -53,7 +63,10 @@ class HostServer:
         self._started_event = threading.Event()
         self._start_error: Exception | None = None
 
-        self._clients: dict[web.WebSocketResponse, str] = {}
+        self._clients: dict[web.WebSocketResponse, _ClientState] = {}
+        self._frame_seq = 0
+        self._frame_packet = b""
+        self._frame_cond: asyncio.Condition | None = None
         self._failed_attempts: dict[str, list[float]] = {}
         self._capturer = ScreenCapturer(
             monitor_index=config.monitor_index,
@@ -74,7 +87,7 @@ class HostServer:
 
     def _notify_clients(self) -> None:
         if self._on_clients_changed:
-            self._on_clients_changed(list(self._clients.values()))
+            self._on_clients_changed([st.label for st in self._clients.values()])
 
     def _check_key(self, candidate: str | None, remote_ip: str) -> bool:
         now = time.monotonic()
@@ -167,6 +180,7 @@ class HostServer:
         site = web.TCPSite(self._runner, host="0.0.0.0", port=self.config.port)
         await site.start()
 
+        self._frame_cond = asyncio.Condition()
         self._stream_task = asyncio.create_task(self._broadcast_loop())
         self._started_event.set()
         self._log(f"Узел связи запущен на порту TCP {self.config.port}")
@@ -206,11 +220,13 @@ class HostServer:
             self._log(f"Отклонён неверный ключ от {remote_ip}")
             raise web.HTTPUnauthorized(text="Invalid connection key")
 
-        ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024, heartbeat=15.0)
+        # compress=False: JPEG is already compressed, permessage-deflate only adds latency/CPU
+        ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024, heartbeat=15.0, compress=False)
         await ws.prepare(request)
 
         client_label = f"{remote_ip}"
-        self._clients[ws] = client_label
+        state = _ClientState(label=client_label, ack=asyncio.Event())
+        self._clients[ws] = state
         self._notify_clients()
         self._log(f"Подключился клиент: {client_label}")
 
@@ -232,6 +248,7 @@ class HostServer:
             }
         )
         self._capturer.reset_cache()
+        state.task = asyncio.create_task(self._client_stream(ws, state))
 
         try:
             async for msg in ws:
@@ -240,6 +257,8 @@ class HostServer:
                 elif msg.type == WSMsgType.ERROR:
                     break
         finally:
+            if state.task:
+                state.task.cancel()
             self._clients.pop(ws, None)
             self._notify_clients()
             self._log(f"Отключился клиент: {client_label}")
@@ -253,6 +272,12 @@ class HostServer:
             return
 
         msg_type = data.get("type")
+        if msg_type == "ack":
+            st = self._clients.get(ws)
+            if st is not None:
+                st.ack.set()
+            return
+
         if msg_type == "ping":
             await ws.send_json({"type": "pong", "ts": data.get("ts")})
             return
@@ -318,68 +343,97 @@ class HostServer:
                 self._input.send_combo([str(c) for c in codes])
 
     async def _broadcast_loop(self) -> None:
-        last_sent = 0.0
+        """Capture loop: grabs frames at target FPS and publishes the latest one to all client streams."""
+        assert self._frame_cond is not None
+        last_new = 0.0
+        last_stats = time.monotonic()
         logged_first_frame = False
         loop = asyncio.get_running_loop()
         while not self._stop_event.is_set():
             interval = 1.0 / max(5, self.config.fps)
             t0 = time.monotonic()
-
             try:
-                if self._clients:
-                    force = (last_sent == 0.0) or ((t0 - last_sent) >= 1.0)
-                    try:
-                        result = await asyncio.wait_for(
-                            loop.run_in_executor(self._cap_executor, self._capturer.capture_frame, force),
-                            timeout=5.0,
-                        )
-                    except asyncio.TimeoutError:
-                        self._log("Таймаут захвата экрана (5с)")
-                        result = None
-                    except Exception as exc:
-                        self._log(f"Ошибка захвата экрана: {exc}")
-                        result = None
-
-                    if result is not None:
-                        last_sent = time.monotonic()
-                        jpeg_bytes, width, height = result
-                        if not logged_first_frame:
-                            logged_first_frame = True
-                            self._log(f"Трансляция активна: {width}×{height} ({len(jpeg_bytes) // 1024} КБ/кадр)")
-                        packet = b"\x01" + struct.pack(">II", width, height) + jpeg_bytes
-                        dead: list[web.WebSocketResponse] = []
-                        send_t0 = time.monotonic()
-                        for ws in list(self._clients.keys()):
-                            if ws.closed:
-                                dead.append(ws)
-                                continue
-                            try:
-                                await asyncio.wait_for(ws.send_bytes(packet), timeout=10.0)
-                            except Exception as exc:
-                                self._log(f"Ошибка отправки кадра ({type(exc).__name__}): {exc}")
-                                dead.append(ws)
-                        send_elapsed = time.monotonic() - send_t0
-                        for ws in dead:
-                            self._clients.pop(ws, None)
-                            if not ws.closed:
-                                try:
-                                    await ws.close()
-                                except Exception:
-                                    pass
-                        if dead:
-                            self._notify_clients()
-                        if send_elapsed > interval:
-                            await asyncio.sleep(min(0.25, send_elapsed * 0.25))
-                else:
+                if not self._clients:
                     logged_first_frame = False
-                    last_sent = 0.0
+                    last_new = 0.0
                     await asyncio.sleep(0.15)
                     continue
+
+                force = (last_new == 0.0) or ((t0 - last_new) >= 1.0)
+                try:
+                    result = await asyncio.wait_for(
+                        loop.run_in_executor(self._cap_executor, self._capturer.capture_frame, force),
+                        timeout=5.0,
+                    )
+                except asyncio.TimeoutError:
+                    self._log("Таймаут захвата экрана (5с)")
+                    result = None
+                except Exception as exc:
+                    self._log(f"Ошибка захвата экрана: {exc}")
+                    result = None
+
+                if result is not None:
+                    last_new = time.monotonic()
+                    jpeg_bytes, width, height = result
+                    if not logged_first_frame:
+                        logged_first_frame = True
+                        self._log(f"Трансляция активна: {width}×{height} ({len(jpeg_bytes) // 1024} КБ/кадр)")
+                    async with self._frame_cond:
+                        self._frame_seq += 1
+                        self._frame_packet = b"\x01" + struct.pack(">II", width, height) + jpeg_bytes
+                        self._frame_cond.notify_all()
+
+                now = time.monotonic()
+                if now - last_stats >= 10.0:
+                    span = now - last_stats
+                    last_stats = now
+                    for st in self._clients.values():
+                        self._log(
+                            f"→ {st.label}: {st.sent_frames / span:.1f} FPS, "
+                            f"{st.sent_bytes / span / 1024:.0f} КБ/с"
+                        )
+                        st.sent_frames = 0
+                        st.sent_bytes = 0
             except Exception as exc:
-                self._log(f"Сбой цикла трансляции: {exc}")
+                self._log(f"Сбой цикла захвата: {exc}")
                 await asyncio.sleep(0.2)
                 continue
 
             elapsed = time.monotonic() - t0
-            sleep_for = max(0.002, interval - elapsed)
-            await asyncio.sleep(sleep_for)
+            await asyncio.sleep(max(0.002, interval - elapsed))
+
+    async def _client_stream(self, ws: web.WebSocketResponse, st: _ClientState) -> None:
+        """Per-client sender. Sends the newest frame only after the client ACKs the previous one,
+        so a slow network never accumulates a backlog (no buffer bloat, no send timeouts)."""
+        assert self._frame_cond is not None
+        warned = False
+        try:
+            while not ws.closed and not self._stop_event.is_set():
+                if st.last_seq:
+                    try:
+                        await asyncio.wait_for(st.ack.wait(), timeout=4.0)
+                        warned = False
+                    except asyncio.TimeoutError:
+                        if not warned:
+                            warned = True
+                            self._log(f"{st.label}: клиент не подтверждает кадры >4с (сеть/VPN режет трафик?)")
+                st.ack.clear()
+
+                async with self._frame_cond:
+                    await self._frame_cond.wait_for(lambda: self._frame_seq > st.last_seq or ws.closed)
+                if ws.closed:
+                    break
+                st.last_seq = self._frame_seq
+                packet = self._frame_packet
+                await ws.send_bytes(packet)
+                st.sent_frames += 1
+                st.sent_bytes += len(packet)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            if not ws.closed:
+                self._log(f"Ошибка отправки кадра ({type(exc).__name__}): {exc}")
+                try:
+                    await ws.close()
+                except Exception:
+                    pass

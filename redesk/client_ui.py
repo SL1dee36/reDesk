@@ -263,7 +263,9 @@ class NativeViewer(QMainWindow):
             connector = aiohttp.TCPConnector(local_addr=(local_ip, 0)) if local_ip else aiohttp.TCPConnector()
             timeout = aiohttp.ClientTimeout(total=None, connect=8.0, sock_connect=8.0)
             async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-                async with session.ws_connect(url, max_msg_size=16 * 1024 * 1024, heartbeat=15.0) as ws:
+                async with session.ws_connect(
+                    url, max_msg_size=16 * 1024 * 1024, heartbeat=15.0, compress=0
+                ) as ws:
                     self._ws = ws
                     sender = asyncio.create_task(self._sender_loop(ws))
                     try:
@@ -310,6 +312,8 @@ class NativeViewer(QMainWindow):
 
     def _on_frame(self, w: int, h: int, jpeg: bytes) -> None:
         res = self.canvas.set_frame(jpeg)
+        # ACK lets the host send the next frame (flow control, no backlog on slow links)
+        self.send_json({"type": "ack"})
         if res is not None:
             self._remote_size = (w, h)
             self._fps_count += 1

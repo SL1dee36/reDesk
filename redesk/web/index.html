@@ -217,7 +217,8 @@
         }
 
         const buf = new Uint8Array(ev.data);
-        if (buf.length < 9 || buf[0] !== 0x01 || decoding) return;
+        if (buf.length < 9 || buf[0] !== 0x01) return;
+        if (decoding) { send({ type: "ack" }); return; }
         decoding = true;
         try {
           const blob = new Blob([buf.subarray(9)], { type: "image/jpeg" });
@@ -239,6 +240,7 @@
           }
         } finally {
           decoding = false;
+          send({ type: "ack" });
         }
       };
 
