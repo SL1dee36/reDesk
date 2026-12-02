@@ -148,7 +148,7 @@ class ReDeskMainWindow(QMainWindow):
 
         self.scale_combo = QComboBox()
         self.scale_combo.addItems(["100%", "75%", "50%"])
-        self.scale_combo.setCurrentText("100%")
+        self.scale_combo.setCurrentText("75%")
         self.scale_combo.currentTextChanged.connect(self._on_host_setting_changed)
 
         stream_row.addWidget(QLabel("FPS:"))

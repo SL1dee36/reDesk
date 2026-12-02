@@ -348,16 +348,28 @@ class HostServer:
                             self._log(f"Трансляция активна: {width}×{height} ({len(jpeg_bytes) // 1024} КБ/кадр)")
                         packet = b"\x01" + struct.pack(">II", width, height) + jpeg_bytes
                         dead: list[web.WebSocketResponse] = []
+                        send_t0 = time.monotonic()
                         for ws in list(self._clients.keys()):
-                            try:
-                                await asyncio.wait_for(ws.send_bytes(packet), timeout=3.0)
-                            except Exception as exc:
-                                self._log(f"Ошибка отправки кадра: {exc}")
+                            if ws.closed:
                                 dead.append(ws)
+                                continue
+                            try:
+                                await asyncio.wait_for(ws.send_bytes(packet), timeout=10.0)
+                            except Exception as exc:
+                                self._log(f"Ошибка отправки кадра ({type(exc).__name__}): {exc}")
+                                dead.append(ws)
+                        send_elapsed = time.monotonic() - send_t0
                         for ws in dead:
                             self._clients.pop(ws, None)
+                            if not ws.closed:
+                                try:
+                                    await ws.close()
+                                except Exception:
+                                    pass
                         if dead:
                             self._notify_clients()
+                        if send_elapsed > interval:
+                            await asyncio.sleep(min(0.25, send_elapsed * 0.25))
                 else:
                     logged_first_frame = False
                     last_sent = 0.0
