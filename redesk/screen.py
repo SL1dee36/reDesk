@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 import mss
 from mss.exception import ScreenShotError
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageGrab
 
 if sys.platform == "win32":
     import ctypes
@@ -122,18 +122,29 @@ class ScreenCapturer:
 
         try:
             shot = sct.grab(mon)
+            raw = shot.raw
+            img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
         except ScreenShotError:
-            if not force:
-                return None
-            # Desktop locked / UAC / headless session: return a compact placeholder frame
-            w = max(320, min(1280, int(mon["width"])))
-            h = max(180, min(720, int(mon["height"])))
-            img = Image.new("RGB", (w, h), (15, 17, 23))
-            draw = ImageDraw.Draw(img)
-            draw.text((24, 24), "reDesk: экран недоступен (UAC / блокировка)", fill=(180, 190, 210))
-            return self._encode_image(img)
+            # Fallback to Pillow ImageGrab (handles some GPU/driver cases where mss BitBlt fails)
+            try:
+                bbox = (
+                    int(mon["left"]),
+                    int(mon["top"]),
+                    int(mon["left"]) + int(mon["width"]),
+                    int(mon["top"]) + int(mon["height"]),
+                )
+                img = ImageGrab.grab(bbox=bbox, all_screens=True).convert("RGB")
+                raw = img.tobytes()
+            except Exception:
+                if not force:
+                    return None
+                w = max(320, min(1280, int(mon["width"])))
+                h = max(180, min(720, int(mon["height"])))
+                img = Image.new("RGB", (w, h), (15, 17, 23))
+                draw = ImageDraw.Draw(img)
+                draw.text((24, 24), "reDesk: экран недоступен (UAC / блокировка)", fill=(180, 190, 210))
+                return self._encode_image(img)
 
-        raw = shot.raw
         cursor = _get_cursor_pos()
         # Fast CRC32 over strided sample + cursor position so cursor movement triggers a frame
         sample = raw[::32]
@@ -144,7 +155,6 @@ class ScreenCapturer:
             return None
         self._last_crc = crc
 
-        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
         if cursor is not None:
             cx = cursor[0] - int(mon["left"])
             cy = cursor[1] - int(mon["top"])

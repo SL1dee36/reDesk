@@ -315,14 +315,13 @@ class HostServer:
                 self._input.send_combo([str(c) for c in codes])
 
     async def _broadcast_loop(self) -> None:
-        frame_counter = 0
+        last_sent = 0.0
         while not self._stop_event.is_set():
             interval = 1.0 / max(5, self.config.fps)
             t0 = time.monotonic()
 
             if self._clients:
-                frame_counter += 1
-                force = (frame_counter == 1) or (frame_counter % max(5, self.config.fps) == 0)
+                force = (last_sent == 0.0) or ((t0 - last_sent) >= 1.0)
                 try:
                     result = await asyncio.to_thread(self._capturer.capture_frame, force)
                 except Exception as exc:
@@ -330,6 +329,7 @@ class HostServer:
                     result = None
 
                 if result is not None:
+                    last_sent = time.monotonic()
                     jpeg_bytes, width, height = result
                     packet = b"\x01" + struct.pack(">II", width, height) + jpeg_bytes
                     dead: list[web.WebSocketResponse] = []
