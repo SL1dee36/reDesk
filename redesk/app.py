@@ -37,6 +37,7 @@ from .network import (
     generate_key,
     get_lan_ips,
     parse_connection_string,
+    setup_lan_for_vpn,
 )
 from .screen import list_monitors
 from .server import HostConfig, HostServer
@@ -169,7 +170,8 @@ class ReDeskMainWindow(QMainWindow):
         self.host_btn.setObjectName("primaryBtn")
         self.host_btn.setMinimumHeight(36)
         self.host_btn.clicked.connect(self._toggle_host)
-        fw_btn = QPushButton("Firewall")
+        fw_btn = QPushButton("Firewall + VPN")
+        fw_btn.setToolTip("Открыть порт в брандмауэре и добавить приоритетный маршрут LAN в обход VPN")
         fw_btn.setMinimumHeight(36)
         fw_btn.clicked.connect(self._open_firewall)
         ctrl_row.addWidget(self.host_btn, stretch=1)
@@ -364,16 +366,21 @@ class ReDeskMainWindow(QMainWindow):
 
     def _open_firewall(self) -> None:
         t = self._current_target()
-        ok, msg = add_windows_firewall_rule(t.port)
+        ok, msg = setup_lan_for_vpn(t.host, t.port)
         self._append_log(msg)
         if ok:
-            QMessageBox.information(self, "Брандмауэр Windows", msg)
+            QMessageBox.information(self, "Firewall + VPN", msg)
         else:
-            QMessageBox.warning(
-                self,
-                "Брандмауэр Windows",
-                f"{msg}\n\nЗапустите программу от имени администратора или разрешите порт TCP {t.port} вручную.",
-            )
+            ok2, msg2 = add_windows_firewall_rule(t.port)
+            self._append_log(msg2)
+            if ok2:
+                QMessageBox.information(self, "Брандмауэр Windows", msg2)
+            else:
+                QMessageBox.warning(
+                    self,
+                    "Firewall + VPN",
+                    f"{msg}\n\nЕсли используете AmneziaVPN, также проверьте Split Tunneling (исключения для локальной сети).",
+                )
 
     def _copy_text(self, text: str) -> None:
         QApplication.clipboard().setText(text)

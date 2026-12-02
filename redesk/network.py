@@ -140,26 +140,95 @@ def parse_connection_string(raw: str, default_port: int = 8765) -> ConnectionTar
     return ConnectionTarget(host=host, port=port, key=key)
 
 
-def add_windows_firewall_rule(port: int, rule_name: str = "reDesk Remote Access") -> tuple[bool, str]:
-    """Attempt to open TCP port in Windows Defender Firewall (requires elevation if not already allowed)."""
-    cmd = [
-        "netsh",
-        "advfirewall",
-        "firewall",
-        "add",
-        "rule",
-        f"name={rule_name} (TCP {port})",
-        "dir=in",
-        "action=allow",
-        "protocol=TCP",
-        f"localport={port}",
-    ]
+def find_matching_local_ip(remote_host: str) -> str | None:
+    """Find a local IPv4 address in the same /24 (or /16) subnet as `remote_host`."""
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        target_ip = ipaddress.IPv4Address(remote_host)
+    except ValueError:
+        return None
+    if not target_ip.is_private:
+        return None
+
+    lan_ips = get_lan_ips()
+    target_parts = remote_host.split(".")
+    for ip in lan_ips:
+        if ip.split(".")[:3] == target_parts[:3]:
+            return ip
+    for ip in lan_ips:
+        if ip.split(".")[:2] == target_parts[:2]:
+            return ip
+    return None
+
+
+def add_windows_firewall_rule(port: int, rule_name: str = "reDesk Remote Access") -> tuple[bool, str]:
+    """Open TCP port in Windows Defender Firewall for all profiles (elevates via UAC if needed)."""
+    ps_script = (
+        f'netsh advfirewall firewall delete rule name="{rule_name} (TCP {port})" >$null 2>&1; '
+        f'netsh advfirewall firewall add rule name="{rule_name} (TCP {port})" '
+        f'dir=in action=allow protocol=TCP localport={port} profile=any'
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
         if proc.returncode == 0:
-            return True, f"Порт TCP {port} открыт в брандмауэре Windows."
+            return True, f"Порт TCP {port} открыт в брандмауэре Windows (все профили)."
+        # Retry with UAC elevation
+        elevated = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f'Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList \'-NoProfile -Command "{ps_script}"\'',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if elevated.returncode == 0:
+            return True, f"Порт TCP {port} открыт в брандмауэре Windows (с правами администратора)."
         msg = (proc.stderr or proc.stdout or "").strip()
-        return False, msg or f"Код ошибки netsh: {proc.returncode} (возможно, нужны права администратора)."
+        return False, msg or f"Не удалось открыть порт (код {proc.returncode})."
+    except Exception as exc:
+        return False, str(exc)
+
+
+def setup_lan_for_vpn(lan_ip: str, port: int) -> tuple[bool, str]:
+    """Open firewall (profile=any) and add a high-priority on-link /24 LAN route to bypass VPN capture."""
+    parts = lan_ip.split(".")
+    if len(parts) != 4:
+        return add_windows_firewall_rule(port)
+    subnet = f"{parts[0]}.{parts[1]}.{parts[2]}.0"
+
+    ps_script = (
+        f'netsh advfirewall firewall delete rule name="reDesk Remote Access (TCP {port})" >$null 2>&1; '
+        f'netsh advfirewall firewall add rule name="reDesk Remote Access (TCP {port})" '
+        f'dir=in action=allow protocol=TCP localport={port} profile=any; '
+        f'$iface = (Get-NetIPAddress -IPAddress "{lan_ip}" -AddressFamily IPv4 -ErrorAction SilentlyContinue).InterfaceIndex; '
+        f'if ($iface) {{ '
+        f'route delete {subnet} >$null 2>&1; '
+        f'route add {subnet} mask 255.255.255.0 0.0.0.0 metric 1 if $iface '
+        f'}}'
+    )
+    try:
+        proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f'Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList \'-NoProfile -Command "{ps_script}"\'',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        if proc.returncode == 0:
+            return True, f"Порт TCP {port} открыт и добавлен приоритетный LAN-маршрут для {subnet}/24 (в обход VPN)."
+        msg = (proc.stderr or proc.stdout or "").strip()
+        return False, msg or "Отменено пользователем или недостаточно прав."
     except Exception as exc:
         return False, str(exc)
 

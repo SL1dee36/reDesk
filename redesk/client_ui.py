@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from .input_control import get_clipboard_text, set_clipboard_text
-from .network import ConnectionTarget
+from .network import ConnectionTarget, find_matching_local_ip
 
 
 class ScreenCanvas(QWidget):
@@ -257,9 +257,12 @@ class NativeViewer(QMainWindow):
 
     async def _ws_client(self) -> None:
         url = f"http://{self.target.host}:{self.target.port}/ws?key={self.target.key}"
+        local_ip = find_matching_local_ip(self.target.host)
         had_error = False
         try:
-            async with aiohttp.ClientSession() as session:
+            connector = aiohttp.TCPConnector(local_addr=(local_ip, 0)) if local_ip else aiohttp.TCPConnector()
+            timeout = aiohttp.ClientTimeout(total=None, connect=8.0, sock_connect=8.0)
+            async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
                 async with session.ws_connect(url, max_msg_size=16 * 1024 * 1024, heartbeat=15.0) as ws:
                     self._ws = ws
                     sender = asyncio.create_task(self._sender_loop(ws))

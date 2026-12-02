@@ -12,6 +12,7 @@ from redesk.input_control import resolve_vk
 from redesk.network import (
     ConnectionTarget,
     find_available_port,
+    find_matching_local_ip,
     generate_key,
     get_lan_ips,
     parse_connection_string,
@@ -47,6 +48,8 @@ def test_network_helpers() -> None:
     assert len(ips) >= 1
     port = find_available_port(18765)
     assert 1 <= port <= 65535
+    # Public IP should not match a local LAN adapter
+    assert find_matching_local_ip("8.8.8.8") is None
 
 
 def test_key_mapping() -> None:
