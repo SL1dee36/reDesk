@@ -141,3 +141,4 @@ def apply_adaptive_theme(app: QApplication) -> bool:
         """
     )
     return dark
+
