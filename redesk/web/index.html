@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>reDesk — Удалённый рабочий стол</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #181b24;
+      --border: #2a2f3d;
+      --text: #e6e9ef;
+      --muted: #8b93a7;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --danger: #ef4444;
+      --ok: #22c55e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      user-select: none;
+    }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+      flex-wrap: wrap;
+      z-index: 10;
+    }
+    .brand { font-weight: 700; color: var(--accent); letter-spacing: 0.3px; }
+    .status { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .dot.ok { background: var(--ok); }
+    .dot.err { background: var(--danger); }
+    .spacer { flex: 1; }
+    select, button, input {
+      background: #232836;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      outline: none;
+    }
+    button { cursor: pointer; transition: background 0.15s; }
+    button:hover { background: #2d3344; }
+    button.primary { background: var(--accent); border-color: var(--accent); }
+    button.primary:hover { background: var(--accent-hover); }
+    .viewport {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      overflow: hidden;
+      background: #07080c;
+    }
+    canvas {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      cursor: default;
+      outline: none;
+    }
+    .auth-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(10, 12, 18, 0.92);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+    }
+    .auth-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 24px;
+      width: 340px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .auth-card h2 { font-size: 17px; }
+    .auth-card p { font-size: 13px; color: var(--muted); }
+    .auth-card input { padding: 9px 12px; font-size: 14px; }
+    .err-msg { color: var(--danger); font-size: 12px; min-height: 16px; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <span class="brand">reDesk</span>
+    <div class="status">
+      <span class="dot" id="dot"></span>
+      <span id="statusText">Отключено</span>
+    </div>
+    <span id="stats" style="color: var(--muted); font-variant-numeric: tabular-nums;"></span>
+    <div class="spacer"></div>
+    <label>Экран:
+      <select id="monitorSel"></select>
+    </label>
+    <label>Качество:
+      <select id="qualitySel">
+        <option value="50">50%</option>
+        <option value="75" selected>75%</option>
+        <option value="90">90%</option>
+      </select>
+    </label>
+    <label>FPS:
+      <select id="fpsSel">
+        <option value="15">15</option>
+        <option value="30" selected>30</option>
+        <option value="60">60</option>
+      </select>
+    </label>
+    <button id="winBtn" title="Отправить клавишу Win">Win</button>
+    <button id="taskMgrBtn" title="Ctrl+Shift+Esc">Диспетчер</button>
+    <button id="clipBtn" title="Синхронизировать буфер обмена">Буфер</button>
+    <button id="fsBtn" class="primary">Полный экран</button>
+  </div>
+
+  <div class="viewport" id="viewport">
+    <canvas id="screen" tabindex="0"></canvas>
+  </div>
+
+  <div class="auth-overlay hidden" id="authOverlay">
+    <div class="auth-card">
+      <h2>Подключение к reDesk</h2>
+      <p>Введите ключ доступа, указанный на управляемом ПК:</p>
+      <input type="password" id="keyInput" placeholder="Ключ подключения" />
+      <div class="err-msg" id="authErr"></div>
+      <button class="primary" id="connectBtn">Подключиться</button>
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("screen");
+    const ctx = canvas.getContext("2d");
+    const dot = document.getElementById("dot");
+    const statusText = document.getElementById("statusText");
+    const statsEl = document.getElementById("stats");
+    const monitorSel = document.getElementById("monitorSel");
+    const qualitySel = document.getElementById("qualitySel");
+    const fpsSel = document.getElementById("fpsSel");
+    const authOverlay = document.getElementById("authOverlay");
+    const keyInput = document.getElementById("keyInput");
+    const authErr = document.getElementById("authErr");
+    const connectBtn = document.getElementById("connectBtn");
+
+    let ws = null;
+    let viewOnly = false;
+    let framesInSec = 0;
+    let lastFpsTick = performance.now();
+    let currentFps = 0;
+    let latencyMs = 0;
+    let lastMoveSent = 0;
+    let decoding = false;
+
+    const params = new URLSearchParams(location.search);
+    let connKey = params.get("key") || "";
+
+    function setStatus(ok, text) {
+      dot.className = "dot " + (ok === true ? "ok" : ok === false ? "err" : "");
+      statusText.textContent = text;
+    }
+
+    function connect(key) {
+      connKey = key;
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const url = `${proto}//${location.host}/ws?key=${encodeURIComponent(key)}`;
+      setStatus(null, "Подключение...");
+      ws = new WebSocket(url);
+      ws.binaryType = "arraybuffer";
+
+      ws.onopen = () => {
+        authOverlay.classList.add("hidden");
+        authErr.textContent = "";
+        canvas.focus();
+      };
+
+      ws.onmessage = async (ev) => {
+        if (typeof ev.data === "string") {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "hello") {
+            viewOnly = !!msg.view_only;
+            setStatus(true, `${msg.hostname}${viewOnly ? " (только просмотр)" : ""}`);
+            monitorSel.innerHTML = "";
+            for (const m of msg.monitors || []) {
+              const opt = document.createElement("option");
+              opt.value = m.index;
+              opt.textContent = m.label;
+              if (m.index === msg.active_monitor) opt.selected = true;
+              monitorSel.appendChild(opt);
+            }
+            qualitySel.value = String(msg.quality || 75);
+            fpsSel.value = String(msg.fps || 30);
+          } else if (msg.type === "pong") {
+            latencyMs = Math.round(performance.now() - msg.ts);
+          } else if (msg.type === "clipboard_data") {
+            try {
+              await navigator.clipboard.writeText(msg.text || "");
+            } catch {}
+          }
+          return;
+        }
+
+        const buf = new Uint8Array(ev.data);
+        if (buf.length < 9 || buf[0] !== 0x01 || decoding) return;
+        decoding = true;
+        try {
+          const blob = new Blob([buf.subarray(9)], { type: "image/jpeg" });
+          const bmp = await createImageBitmap(blob);
+          if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+            canvas.width = bmp.width;
+            canvas.height = bmp.height;
+          }
+          ctx.drawImage(bmp, 0, 0);
+          bmp.close();
+
+          framesInSec++;
+          const now = performance.now();
+          if (now - lastFpsTick >= 1000) {
+            currentFps = framesInSec;
+            framesInSec = 0;
+            lastFpsTick = now;
+            statsEl.textContent = `${canvas.width}×${canvas.height} | ${currentFps} FPS | ${latencyMs} мс`;
+          }
+        } finally {
+          decoding = false;
+        }
+      };
+
+      ws.onclose = (ev) => {
+        if (ev.code === 4001 || ev.code === 1006) {
+          setStatus(false, "Нет подключения");
+          authOverlay.classList.remove("hidden");
+          if (connKey) authErr.textContent = "Неверный ключ или хост недоступен";
+        } else {
+          setStatus(false, "Соединение закрыто");
+        }
+      };
+    }
+
+    setInterval(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "ping", ts: performance.now() }));
+      }
+    }, 2000);
+
+    function send(obj) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(obj));
+      }
+    }
+
+    function normCoords(e) {
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return { x: 0, y: 0 };
+      const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      return { x, y };
+    }
+
+    const BTN_NAMES = { 0: "left", 1: "middle", 2: "right", 3: "x1", 4: "x2" };
+
+    canvas.addEventListener("mousemove", (e) => {
+      if (viewOnly) return;
+      const now = performance.now();
+      if (now - lastMoveSent < 12) return;
+      lastMoveSent = now;
+      const { x, y } = normCoords(e);
+      send({ type: "mouse_move", x, y });
+    });
+
+    canvas.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      canvas.focus();
+      if (viewOnly) return;
+      const { x, y } = normCoords(e);
+      send({ type: "mouse_down", button: BTN_NAMES[e.button] || "left", x, y });
+    });
+
+    canvas.addEventListener("mouseup", (e) => {
+      e.preventDefault();
+      if (viewOnly) return;
+      const { x, y } = normCoords(e);
+      send({ type: "mouse_up", button: BTN_NAMES[e.button] || "left", x, y });
+    });
+
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      if (viewOnly) return;
+      const dy = e.deltaY ? (e.deltaY > 0 ? -120 : 120) : 0;
+      const dx = e.deltaX ? (e.deltaX > 0 ? 120 : -120) : 0;
+      send({ type: "wheel", dy, dx });
+    }, { passive: false });
+
+    canvas.addEventListener("keydown", (e) => {
+      e.preventDefault();
+      if (viewOnly) return;
+      send({ type: "key_down", code: e.code, key: e.key });
+    });
+
+    canvas.addEventListener("keyup", (e) => {
+      e.preventDefault();
+      if (viewOnly) return;
+      send({ type: "key_up", code: e.code, key: e.key });
+    });
+
+    monitorSel.addEventListener("change", () => send({ type: "set_config", monitor: Number(monitorSel.value) }));
+    qualitySel.addEventListener("change", () => send({ type: "set_config", quality: Number(qualitySel.value) }));
+    fpsSel.addEventListener("change", () => send({ type: "set_config", fps: Number(fpsSel.value) }));
+
+    document.getElementById("winBtn").addEventListener("click", () => {
+      send({ type: "combo", codes: ["MetaLeft"] });
+      canvas.focus();
+    });
+    document.getElementById("taskMgrBtn").addEventListener("click", () => {
+      send({ type: "combo", codes: ["ControlLeft", "ShiftLeft", "Escape"] });
+      canvas.focus();
+    });
+    document.getElementById("clipBtn").addEventListener("click", async () => {
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text) send({ type: "clipboard_set", text });
+      } catch {}
+      send({ type: "clipboard_get" });
+      canvas.focus();
+    });
+    document.getElementById("fsBtn").addEventListener("click", () => {
+      const vp = document.getElementById("viewport");
+      if (!document.fullscreenElement) {
+        vp.requestFullscreen?.();
+      } else {
+        document.exitFullscreen?.();
+      }
+      canvas.focus();
+    });
+
+    connectBtn.addEventListener("click", () => connect(keyInput.value.trim()));
+    keyInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") connect(keyInput.value.trim());
+    });
+
+    if (connKey) {
+      connect(connKey);
+    } else {
+      authOverlay.classList.remove("hidden");
+    }
+  </script>
+</body>
+</html>
+
