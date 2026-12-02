@@ -348,6 +348,8 @@ class NativeViewer(QMainWindow):
         if rw > 0:
             kbps = self._bytes_count // 1024
             self.stats_lbl.setText(f"{rw}×{rh} | {self._fps_count} FPS | {kbps} КБ/с")
+        elif self._ws is not None:
+            self.stats_lbl.setText("Ожидание кадра...")
         self._fps_count = 0
         self._bytes_count = 0
 

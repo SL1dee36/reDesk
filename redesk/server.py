@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hmac
 import json
 import socket
@@ -61,6 +62,7 @@ class HostServer:
         )
         self._input = InputController()
         self._stream_task: asyncio.Task | None = None
+        self._cap_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="reDesk-Cap")
 
     @property
     def is_running(self) -> bool:
@@ -108,6 +110,7 @@ class HostServer:
             self._thread.join(timeout=3.0)
         self._thread = None
         self._capturer.close()
+        self._cap_executor.shutdown(wait=False)
 
     def disconnect_all(self) -> None:
         if self._loop and self._loop.is_running():
@@ -316,34 +319,53 @@ class HostServer:
 
     async def _broadcast_loop(self) -> None:
         last_sent = 0.0
+        logged_first_frame = False
+        loop = asyncio.get_running_loop()
         while not self._stop_event.is_set():
             interval = 1.0 / max(5, self.config.fps)
             t0 = time.monotonic()
 
-            if self._clients:
-                force = (last_sent == 0.0) or ((t0 - last_sent) >= 1.0)
-                try:
-                    result = await asyncio.to_thread(self._capturer.capture_frame, force)
-                except Exception as exc:
-                    self._log(f"Ошибка захвата экрана: {exc}")
-                    result = None
+            try:
+                if self._clients:
+                    force = (last_sent == 0.0) or ((t0 - last_sent) >= 1.0)
+                    try:
+                        result = await asyncio.wait_for(
+                            loop.run_in_executor(self._cap_executor, self._capturer.capture_frame, force),
+                            timeout=5.0,
+                        )
+                    except asyncio.TimeoutError:
+                        self._log("Таймаут захвата экрана (5с)")
+                        result = None
+                    except Exception as exc:
+                        self._log(f"Ошибка захвата экрана: {exc}")
+                        result = None
 
-                if result is not None:
-                    last_sent = time.monotonic()
-                    jpeg_bytes, width, height = result
-                    packet = b"\x01" + struct.pack(">II", width, height) + jpeg_bytes
-                    dead: list[web.WebSocketResponse] = []
-                    for ws in list(self._clients.keys()):
-                        try:
-                            await asyncio.wait_for(ws.send_bytes(packet), timeout=2.0)
-                        except Exception:
-                            dead.append(ws)
-                    for ws in dead:
-                        self._clients.pop(ws, None)
-                    if dead:
-                        self._notify_clients()
-            else:
-                await asyncio.sleep(0.15)
+                    if result is not None:
+                        last_sent = time.monotonic()
+                        jpeg_bytes, width, height = result
+                        if not logged_first_frame:
+                            logged_first_frame = True
+                            self._log(f"Трансляция активна: {width}×{height} ({len(jpeg_bytes) // 1024} КБ/кадр)")
+                        packet = b"\x01" + struct.pack(">II", width, height) + jpeg_bytes
+                        dead: list[web.WebSocketResponse] = []
+                        for ws in list(self._clients.keys()):
+                            try:
+                                await asyncio.wait_for(ws.send_bytes(packet), timeout=3.0)
+                            except Exception as exc:
+                                self._log(f"Ошибка отправки кадра: {exc}")
+                                dead.append(ws)
+                        for ws in dead:
+                            self._clients.pop(ws, None)
+                        if dead:
+                            self._notify_clients()
+                else:
+                    logged_first_frame = False
+                    last_sent = 0.0
+                    await asyncio.sleep(0.15)
+                    continue
+            except Exception as exc:
+                self._log(f"Сбой цикла трансляции: {exc}")
+                await asyncio.sleep(0.2)
                 continue
 
             elapsed = time.monotonic() - t0

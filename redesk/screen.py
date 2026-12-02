@@ -125,7 +125,9 @@ class ScreenCapturer:
             raw = shot.raw
             img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
         except ScreenShotError:
-            # Fallback to Pillow ImageGrab (handles some GPU/driver cases where mss BitBlt fails)
+            # Fallback 1: Pillow ImageGrab
+            img = None
+            raw = b""
             try:
                 bbox = (
                     int(mon["left"]),
@@ -136,6 +138,9 @@ class ScreenCapturer:
                 img = ImageGrab.grab(bbox=bbox, all_screens=True).convert("RGB")
                 raw = img.tobytes()
             except Exception:
+                img = None
+
+            if img is None:
                 if not force:
                     return None
                 w = max(320, min(1280, int(mon["width"])))
